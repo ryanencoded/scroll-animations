@@ -1,32 +1,30 @@
 
 /**
  * Custom Scroll Animate using animate.css.
- * Add .scroll-animations to the root wrapper (recommended: main).
- * Set the viewport threshold below to control when animations trigger.
+ * Add .scroll-animations once to the root wrapper (recommended: <main>).
+ * Change threshold below to set how much of an element must be visible.
  *
  * Individual elements:
- *   data-animate="fadeInUp"       Animate.css effect (required)
- *   data-animate-duration="800"   Duration in milliseconds
- *   data-animate-delay="200"      Delay in milliseconds
- *   data-animate-repeat="2"       Repeat count or "infinite"
- *   data-animate-position="1"     Position within a sequence (starts at 1)
+ *   data-animate="fadeInUp"         Animate.css effect (required)
+ *   data-animate-duration="800"     Duration in milliseconds
+ *   data-animate-delay="200"        Delay in milliseconds
+ *   data-animate-repeat="2"         Repeat count or "infinite" (standalone only)
+ *   data-animate-priority="1"       Reveal order among eligible sequence items
  *
  * Sequence parent (cannot also have data-animate):
  *   data-animate-sequence="forward"  "forward", "reverse", or empty for forward
- *   data-animate-interval="150"     Milliseconds between starts; omitted/0
- *                                   waits for the previous animation to finish
+ *   data-animate-interval="150"     Milliseconds between starts; omitted waits
+ *                                    for completion; 0 starts eligible items together
  *
  * Example:
  *   <div data-animate-sequence="forward" data-animate-interval="150">
- *     <div data-animate="fadeInUp">First</div>
- *     <div data-animate="zoomIn" data-animate-duration="500">Second</div>
+ *     <div data-animate="fadeInUp" data-animate-priority="2">First</div>
+ *     <div data-animate="zoomIn" data-animate-priority="1">Second</div>
  *   </div>
  *
- * Sequence children always animate once; repeat settings are ignored.
- * Sequence-only attributes have no effect outside a sequence.
- * Explicit data settings override conflicting CSS animation timing.
+ * Sequence items animate once and only after reaching the viewport threshold.
+ * Priority and interval only apply within a sequence; data settings override CSS.
  */
-
 (function () {
   "use strict";
 
@@ -45,7 +43,84 @@
 
     if (!("IntersectionObserver" in window)) return;
 
-    // Apply optional settings without changing existing CSS defaults.
+    // Check existing animate.css classes before adding our own.
+    function warnClasses(element, inSequence) {
+      const classes = Array.from(element.classList)
+        .filter((name) => name.startsWith("animate__"));
+
+      if (!classes.length) return;
+
+      console.warn(
+        "[ScrollAnimate] Use data attributes instead of animate.css classes:",
+        element
+      );
+
+      const effect = element.dataset.animate;
+      const utilities = /^(animated|infinite|repeat-[123]|fast|faster|slow|slower|delay-[1-5]s)$/;
+      const existingEffect = classes.find(
+        (name) => !utilities.test(name.slice(9))
+      );
+
+      if (existingEffect && existingEffect !== `animate__${effect}`) {
+        console.warn(
+          `[ScrollAnimate] ${existingEffect} conflicts with data-animate="${effect}".`,
+          element
+        );
+        element.classList.remove(existingEffect);
+      }
+
+      const speeds = {
+        faster: 500,
+        fast: 800,
+        slow: 2000,
+        slower: 3000
+      };
+
+      const duration = element.dataset.animateDuration;
+      const delay = element.dataset.animateDelay;
+      const repeat = element.dataset.animateRepeat;
+
+      classes.forEach((name) => {
+        const utility = name.slice(9);
+
+        if (duration !== undefined &&
+            speeds[utility] !== undefined &&
+            speeds[utility] !== Number(duration)) {
+          console.warn(
+            `[ScrollAnimate] ${name} conflicts with data-animate-duration="${duration}".`,
+            element
+          );
+        }
+
+        if (delay !== undefined &&
+            /^delay-[1-5]s$/.test(utility) &&
+            Number(utility[6]) * 1000 !== Number(delay)) {
+          console.warn(
+            `[ScrollAnimate] ${name} conflicts with data-animate-delay="${delay}".`,
+            element
+          );
+        }
+
+        if (utility === "infinite" || /^repeat-[123]$/.test(utility)) {
+          const classRepeat = utility === "infinite"
+            ? "infinite"
+            : utility.slice(7);
+
+          if (inSequence ||
+              (repeat !== undefined && repeat !== classRepeat)) {
+            console.warn(
+              `[ScrollAnimate] ${name} conflicts with ${
+                inSequence
+                  ? "sequence repetition (always 1)"
+                  : `data-animate-repeat="${repeat}"`
+              }.`,
+              element
+            );
+          }
+        }
+      });
+    }
+
     function applyOptions(element, inSequence = false) {
       const { animateDuration, animateDelay, animateRepeat } = element.dataset;
 
@@ -71,7 +146,6 @@
       }
     }
 
-    // Preserve the original class-based animation trigger.
     function animate(element, inSequence = false, done) {
       const animation = element.dataset.animate;
       applyOptions(element, inSequence);
@@ -94,7 +168,6 @@
         `animate__${animation}`
       );
 
-      // Zero-duration animations do not fire animationend.
       if (done) {
         const style = window.getComputedStyle(element);
         const durations = style.animationDuration.split(",");
@@ -106,109 +179,151 @@
       }
     }
 
-    // Resolve sequence positions, then optionally reverse the order.
-    function sequenceChildren(parent) {
+    // Each sequence maintains its own eligible queue and timing.
+    const sequences = new Map();
+    const membership = new Map();
+
+    wrapper.querySelectorAll("[data-animate-sequence]").forEach((parent) => {
+      if (parent.hasAttribute("data-animate")) return;
+
       const children = Array.from(parent.querySelectorAll("[data-animate]"))
-        .filter((element) => element.closest("[data-animate-sequence]") === parent);
+        .filter((element) =>
+          element.closest("[data-animate-sequence]") === parent
+        );
 
-      const slots = Array(children.length).fill(null);
-      const positioned = [];
-      const unpositioned = [];
+      if (!children.length) return;
 
-      children.forEach((element) => {
-        const raw = element.dataset.animatePosition;
-        const position = Number(raw);
+      const seen = new Map();
 
-        if (raw && Number.isInteger(position) &&
-            position >= 1 && position <= children.length) {
-          positioned.push({ element, position });
+      children.forEach((element, index) => {
+        membership.set(element, parent);
+
+        const priority = element.dataset.animatePriority;
+        if (priority === undefined || priority.trim() === "") return;
+
+        const number = Number(priority);
+        if (!Number.isInteger(number) || number < 1) return;
+
+        if (seen.has(number)) {
+          console.warn(
+            `[ScrollAnimate] Duplicate priority ${number}; using DOM order to break ties.`,
+            seen.get(number),
+            element
+          );
         } else {
-          unpositioned.push(element);
+          seen.set(number, element);
         }
       });
 
-      // Explicit positions take priority; duplicates use the next free slot.
-      positioned.sort((a, b) => a.position - b.position);
+      const raw = parent.dataset.animateInterval;
+      const interval = raw !== undefined && raw.trim() !== "" &&
+        Number.isFinite(Number(raw)) && Number(raw) >= 0
+          ? Number(raw)
+          : null;
 
-      positioned.forEach(({ element, position }) => {
-        let index = position - 1;
-
-        while (index < slots.length && slots[index]) index++;
-        if (index === slots.length) {
-          index = slots.findIndex((slot) => !slot);
-        }
-
-        slots[index] = element;
+      sequences.set(parent, {
+        pending: [],
+        interval,
+        reverse: parent.dataset.animateSequence === "reverse",
+        order: new Map(children.map((element, index) => [element, index])),
+        active: false,
+        lastStart: null,
+        timer: null
       });
+    });
 
-      slots.forEach((element, index) => {
-        if (!element) slots[index] = unpositioned.shift();
-      });
+    function sequencePriority(element) {
+      const raw = element.dataset.animatePriority;
+      const number = Number(raw);
 
-      if (parent.dataset.animateSequence === "reverse") {
-        slots.reverse();
-      }
-
-      return slots;
+      return raw !== undefined && raw.trim() !== "" &&
+        Number.isInteger(number) && number >= 1
+          ? number
+          : Infinity;
     }
 
-    // Play sequence using either completion or interval timing.
     function playSequence(parent) {
-      const children = sequenceChildren(parent);
-      const raw = parent.dataset.animateInterval;
+      const state = sequences.get(parent);
+      if (!state || !state.pending.length ||
+          state.timer !== null || state.active) return;
 
-      const interval = raw !== undefined &&
-        Number.isFinite(Number(raw)) && Number(raw) > 0
-          ? Number(raw)
-          : 0;
+      if (state.interval === 0) {
+        while (state.pending.length) {
+          animate(state.pending.shift(), true);
+        }
+        return;
+      }
 
-      if (interval > 0) {
-        children.forEach((element, index) => {
-          window.setTimeout(() => animate(element, true), index * interval);
+      if (state.interval !== null && state.lastStart !== null) {
+        const remaining = state.interval - (performance.now() - state.lastStart);
+
+        if (remaining > 0) {
+          state.timer = window.setTimeout(() => {
+            state.timer = null;
+            playSequence(parent);
+          }, remaining);
+          return;
+        }
+      }
+
+      const element = state.pending.shift();
+
+      if (state.interval === null) {
+        state.active = true;
+
+        animate(element, true, () => {
+          state.active = false;
+          playSequence(parent);
         });
       } else {
-        let index = 0;
-
-        function next() {
-          if (index < children.length) {
-            animate(children[index++], true, next);
-          }
-        }
-
-        next();
+        state.lastStart = performance.now();
+        animate(element, true);
+        playSequence(parent);
       }
     }
 
     const observer = new IntersectionObserver((entries) => {
+      const ready = new Set();
+
       entries.forEach((entry) => {
-        if (!entry.isIntersecting) return;
+        if (!entry.isIntersecting ||
+            entry.intersectionRatio < threshold) return;
 
         const element = entry.target;
+        const parent = membership.get(element);
 
-        if (element.hasAttribute("data-animate-sequence")) {
-          playSequence(element);
+        if (parent) {
+          sequences.get(parent).pending.push(element);
+          ready.add(parent);
         } else {
           animate(element);
         }
 
         observer.unobserve(element);
       });
+
+      // Order newly eligible items before starting their sequence.
+      ready.forEach((parent) => {
+        const state = sequences.get(parent);
+
+        state.pending.sort((a, b) => {
+          const difference = sequencePriority(a) - sequencePriority(b);
+          const order = Number.isNaN(difference) || difference === 0
+            ? state.order.get(a) - state.order.get(b)
+            : difference;
+
+          return state.reverse ? -order : order;
+        });
+
+        playSequence(parent);
+      });
     }, {
       threshold
     });
 
-    // Observe standalone elements as before.
     elements.forEach((element) => {
-      if (!element.closest("[data-animate-sequence]")) {
-        observer.observe(element);
-      }
-    });
-
-    // Sequence parents trigger their children instead.
-    wrapper.querySelectorAll("[data-animate-sequence]").forEach((parent) => {
-      if (!parent.hasAttribute("data-animate") && sequenceChildren(parent).length) {
-        observer.observe(parent);
-      }
+      warnClasses(element, membership.has(element));
+      observer.observe(element);
     });
 
     wrapper.classList.add("animations-ready");
